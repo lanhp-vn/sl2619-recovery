@@ -1,0 +1,15 @@
+# eMMC image bundle — Synaptics-distributed, ~1.4 GB, files exceed GitHub limits.
+# Download sl2619_scarthgap_6.12_v2.4.0.zip from the SDK release and unpack here.
+eMMCimg/
+
+# OS / editor cruft
+Thumbs.db
+Desktop.ini
+.DS_Store
+*~
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
