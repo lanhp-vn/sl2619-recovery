@@ -103,6 +103,13 @@ dispense notify sent (5aa50100)        # each ENTER
 ```
 Phone receives `5A-A5-01-00` on FFB2. **End-to-end proven.**
 
+![nRF Connect: connected peripheral showing advertised service 00FB, primary service FFB0, notify characteristic FFB2 with Last Read 5AA5 0100](nrf-connect-working.jpg)
+
+> nRF Connect on the phone, connected: advertised service `00FB`, primary
+> service `FFB0`, char `FFB2` (Notify) with `Last Read 5AA5 0100`. (The
+> advertised name shown in the capture is the project's own; substitute your
+> `MyPeripheral`-equivalent.)
+
 ---
 
 ## 2. As-probed findings — 2026-06-01 (read-only SSH)
