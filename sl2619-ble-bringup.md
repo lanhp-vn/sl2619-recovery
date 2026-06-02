@@ -1,30 +1,111 @@
 # SL2619 BLE / Bluetooth bring-up (M.2 combo, Astra v2.4.0)
 
-> **Status (2026-06-01): revB pin-mux blocker RESOLVED by Astra v2.4; BLE is
-> functional.** `systemctl restart brcm_bt_start.service` + `hciconfig hci0 up`
-> → `UP RUNNING`, `errors:0`; an active `bluetoothctl scan` discovered ~15 real
-> LE devices (with manufacturer-data + RSSI) with the adapter **staying UP,
-> `errors:0`, no power-down under load.** BR/EDR + LE central/scan confirmed.
-> One **OPEN item** remains: the chip auto-powered-down once after boot (§3.2) —
-> verify whether it recurs each boot (a clean `reboot` test) so you needn't
-> restart `brcm_bt_start` manually.
+> **Status (2026-06-01): WORKING, proven end-to-end.** The revB pin-mux blocker
+> is **resolved by Astra v2.4.0**. The M.2 combo's BT (`hci0`, UART, SYN43711)
+> enumerates + firmware-patches at boot; `bluetoothctl scan` discovers real LE
+> devices under load with no power-down; and **pybleno advertised a peripheral, a
+> phone connected, subscribed to char `0xFFB2`, and received `5A A5 01 00`** — a
+> full GATT-notify wire contract, on real hardware. §1 is the copy-paste recipe;
+> §3 explains why each non-obvious step is needed.
 
 Bring-up companion to
-[`sl2619-postrecovery-bringup.md`](sl2619-postrecovery-bringup.md) (network +
-SSH first). Targets the **M.2 daughter-card** Wi-Fi/BT combo on the SL2619 RDK.
+[`sl2619-postrecovery-bringup.md`](sl2619-postrecovery-bringup.md) (get the board
+networked + SSH-reachable first). Targets the **M.2 daughter-card** Wi-Fi/BT
+combo on the SL2619 RDK. Examples use the SSH alias `myboard-sl2619` and the
+advertised name `MyPeripheral` — substitute your own.
 
 ---
 
-## 0. TL;DR
+## 0. TL;DR (what works, and the four gotchas)
 
-- **v2.4 fixed the revB pin-mux** (Synaptics support + boot `RELEASE_NOTE`: revA/B/C). Pre-v2.4 there was *no* `hci*`; now there is.
-- At **boot**, `brcm_bt_start.service` → `brcm_patchram_plus` powers the chip on, downloads the `.hcd` patch at 3 Mbaud over `/dev/ttyS1`, and creates **`hci0`**. BlueZ caches its full v5.3 cap set (A2DP/HFP/GATT, **central + peripheral**, 16 ext-adv instances, Coded PHY). **This part works.**
-- **But `hci0` can come up DOWN** and `hciconfig hci0 up` → `Connection timed out (110)`. A Broadcom chip **loses its RAM `.hcd` patch when `BT_REG_ON` drops** — so once powered down, `hciconfig up` (which re-powers but does **not** re-patch) talks to a dead/unpatched chip → garbage frames (`-84`) → driver powers off → `HCI_Reset` (0x1003) tx-timeout → the `-110`.
-- **Recovery = re-power + re-patch** (`systemctl restart brcm_bt_start.service`), not `hciconfig up`. **Open:** what cuts `BT_REG_ON` in the first place (§3.2).
+- **v2.4 fixed the revB pin-mux.** Pre-v2.4 there was *no* `hci*`; now `hci0`
+  enumerates + patches at boot via `brcm_bt_start.service`.
+- **BLE works in both roles:** central (`bluetoothctl scan`) and **peripheral**
+  (pybleno advertise + GATT notify), confirmed end-to-end.
+- The four traps that the recipe handles (each cost a debugging round):
+  1. **Patch lives in chip RAM** — if `BT_REG_ON` drops, `hci0` goes DOWN and a
+     bare `hciconfig up` can't recover (it re-powers but can't re-patch).
+     Recovery = `systemctl restart brcm_bt_start.service` (§3.2).
+  2. **Mandatory `hciconfig up`→`down` reset cycle** before pybleno, or it fails
+     with `Command Disallowed` (§3.3).
+  3. **Board Python has no `pip`** → pybleno is staged manually (§1a).
+  4. **Board Python has no `fcntl`** → a ctypes shim is staged (§1a, §3.4).
 
 ---
 
-## 1. As-probed findings — 2026-06-01 (read-only SSH)
+## 1. The working recipe
+
+### 1a. One-time host-side staging (pybleno + fcntl shim + runner)
+
+The board can't `pip install` (no `pip`/`ensurepip`), so prepare pybleno on the
+host and `scp` the package tree onto the board's `PYTHONPATH`. You need three
+things on the board:
+
+1. **A patched pybleno** — pybleno (pure-Python, no deps) needs small edits to
+   `pybleno/hci_socket/BluetoothHCI/BluetoothHCI.py` for Python 3.12 / kernel
+   6.x (socket constructor + buffer-handling changes). Upstream:
+   <https://github.com/Adam-Langley/pybleno>.
+2. **An `fcntl` shim** — the board's Yocto Python ships no `fcntl` module.
+   pybleno only references `fcntl.ioctl` (and its `device_up` ioctl path is
+   unused under `HCI_CHANNEL_USER`), so a tiny `ctypes`-backed `ioctl` shim saved
+   as `fcntl.py` on the `PYTHONPATH` satisfies `import fcntl` (§3.4).
+3. **An advertiser script** — your own peripheral runner (built on pybleno's
+   `Bleno` API) that advertises a service and pushes GATT notifications.
+
+```bash
+# host — download pybleno (pure-Python, no deps) and unpack
+python3 -m pip download pybleno --no-deps -d /tmp/dl
+( cd /tmp/dl && tar xzf pybleno-*.tar.gz )
+# ...apply the Py3.12/kernel-6.x edits to pybleno/hci_socket/BluetoothHCI/BluetoothHCI.py...
+
+# stage to the board: patched pybleno pkg, fcntl shim, your advertiser script
+scp -r /tmp/dl/pybleno-*/pybleno   myboard-sl2619:/tmp/pylibs/
+scp fcntl_shim.py                  myboard-sl2619:/tmp/pylibs/fcntl.py
+scp ble_advertise.py               myboard-sl2619:/tmp/
+```
+
+> `/tmp` is **volatile** — for a reboot-durable setup, stage to
+> `/mnt/sdcard/pylibs/` instead and point `PYTHONPATH` there.
+
+### 1b. Board-side bring-up (every boot / before each pybleno run)
+
+```sh
+# board (ssh myboard-sl2619)
+systemctl stop bluetooth                    # pybleno needs exclusive control, not BlueZ
+systemctl restart brcm_bt_start.service     # re-power + re-patch the chip; leaves hci0 DOWN
+hciconfig hci0 up                           # REQUIRED kernel HCI Reset/init (else 'Command Disallowed' — §3.3)
+hciconfig hci0 down                         # release for pybleno's HCI_CHANNEL_USER claim
+```
+
+### 1c. Run the peripheral + phone test
+
+```sh
+# board — advertise; a TTY lets ENTER fire repeat notifies
+PYTHONPATH=/tmp:/tmp/pylibs python3 /tmp/ble_advertise.py --hci hci0 --timeout-s 120
+#   example wire contract: name=MyPeripheral  adv-svc=0x00FB  primary=0xFFB0  notify=0xFFB2  payload=5A A5 01 00
+```
+
+On the phone (**nRF Connect**): scan → **MyPeripheral** → connect → expand
+service **`0xFFB0`** → enable notifications on char **`0xFFB2`**. The board
+auto-sends `5A A5 01 00` on subscribe; press **ENTER** for each subsequent notify.
+
+### 1d. Confirmed output (2026-06-01, this is what success looks like)
+
+```
+BLE state = poweredOn
+advertising as 'MyPeripheral' on hci0, primary svc 0xFFB0
+advertising started, waiting up to 120.0 s for a subscriber
+central connected (<central-mac>)
+central subscribed to FFB2
+subscriber attached to 0xFFB2
+dispense notify sent (5aa50100)        # auto on subscribe
+dispense notify sent (5aa50100)        # each ENTER
+```
+Phone receives `5A-A5-01-00` on FFB2. **End-to-end proven.**
+
+---
+
+## 2. As-probed findings — 2026-06-01 (read-only SSH)
 
 | Item | Value |
 | --- | --- |
@@ -33,14 +114,14 @@ SSH first). Targets the **M.2 daughter-card** Wi-Fi/BT combo on the SL2619 RDK.
 | **BT transport** | **UART** — `hci0  Type: Primary  Bus: UART`, on **`/dev/ttyS1`** (`e5031000.uart`, `base_baud=6250000`) |
 | BT BD address | wlan0 MAC **+ 1** (same combo module) |
 | **Combo chip** | **SYN43711** — Wi-Fi fw `fw_sd_bcm43711.bin` (SDIO/mmc1, `bcmdhd`); BT patch `SYN43711A0_001.001.005.0019.0000_Generic_UART_37_4MHz…hcd` |
-| BT patch firmware dir | **`/lib/firmware/bcm/`** (the patchram arg is the *dir* `/lib/firmware/bcm`; `/lib/firmware/brcm/` does not exist) |
+| BT patch firmware dir | **`/lib/firmware/bcm/`** (patchram arg is the *dir*; `/lib/firmware/brcm/` does not exist) |
 | `BT_REG_ON` power | I²C GPIO expander at **`0-0044`** → `bluetooth-rfkill` platform driver (`/sys/bus/platform/devices/bt_reg_on`) |
-| Attach service | **`brcm_bt_start.service`** (enabled, oneshot, `RemainAfterExit=yes`) → backgrounds `brcm_patchram_plus` |
-| `hci0` admin state | **DOWN** (after a power-down); `hciconfig hci0 up` → `Connection timed out (110)` |
-| `bluetoothd` / `bluealsa` | running; `bluetoothctl show` returns full **cached** caps (read at boot, pre power-down) |
-| `rfkill` | BT not blocked; systemd-rfkill saved state `platform-bt_reg_on:bluetooth = 0` (unblocked) — **not** the culprit |
+| Attach service | **`brcm_bt_start.service`** (enabled, oneshot, `RemainAfterExit=yes`) → backgrounds `brcm_patchram_plus` at 3 Mbaud |
+| `bluetoothd` / `bluealsa` | present + enabled; stop `bluetooth` before pybleno |
+| Board Python | 3.12.x — **no `pip`/`ensurepip`, no `fcntl` module** |
+| LE caps (hci0) | `<LE support>`, `<LE and BR/EDR>`; advertising states supported (central + peripheral) |
 
-### Ground-truth corrections
+### Ground-truth note
 A naive reading of older combo modules assumes BT-on-SDIO, `btbcm.ko`,
 `/lib/firmware/brcm/*`, maybe `hci1`. The live board contradicts all four:
 **BT is UART (`hci0`, ttyS1)**; only **Wi-Fi** is on SDIO1/mmc1; firmware is in
@@ -48,123 +129,83 @@ A naive reading of older combo modules assumes BT-on-SDIO, `btbcm.ko`,
 
 ---
 
-## 2. Board revision (revA vs revB) — not software-discoverable
+## 3. Why each step — root cause & gotchas
+
+### 3.1 Boot bring-up succeeds (the pin-mux fix is real)
+At boot, `brcm_bt_start.service` → `brcm_patchram_plus --enable_hci --patchram
+/lib/firmware/bcm /dev/ttyS1` powers the chip on, downloads the `.hcd` at
+3 Mbaud (`Done setting baudrate` / `Done setting line discpline`), and creates
+`hci0`. BlueZ reads the full v5.3 cap set. v2.4's boot firmware carries the
+revB pin-mux fix (CM52 `RELEASE_NOTE.txt`: *"Support RDK revA, revB and revC"*).
+
+### 3.2 The patch lives in chip RAM → recovery is a service restart, not `up`
+The `.hcd` is downloaded into the controller's RAM and is **lost whenever
+`BT_REG_ON` drops** (the chip powers off). Once that happens, `hci0` is DOWN and
+a bare `hciconfig hci0 up` **cannot** recover it: it re-powers the chip but does
+not re-download the patch, so it drives an unpatched/dead controller →
+`Frame reassembly failed (-84)` → driver powers off again → `HCI_Reset` (opcode
+`0x1003`) tx-timeout → `Can't init device hci0: Connection timed out (110)`.
+**Recovery = `systemctl restart brcm_bt_start.service`** (kills the stale
+patchram holding `/dev/ttyS1`, re-powers, re-downloads `.hcd`, re-attaches).
+
+### 3.3 The mandatory `up`→`down` reset cycle (`Command Disallowed`)
+A freshly patchram-attached controller has **not** had a kernel HCI Reset.
+pybleno's `HCI_CHANNEL_USER` advertising sequence then fails with
+`RuntimeError: BLE advertising error: Exception('Command Disallowed')` (HCI
+0x0C). `hciconfig hci0 up` runs the kernel reset+init; `hciconfig hci0 down`
+hands the now-reset (still patched) controller to pybleno. Confirmed both ways:
+without the cycle → `Command Disallowed`; with it → `advertising started`.
+
+### 3.4 No `pip`, no `fcntl` on the board
+The Yocto Python 3.12 ships without `pip`/`ensurepip` (→ stage pybleno manually,
+§1a) and without the `fcntl` module. pybleno only calls `fcntl.ioctl`; its
+`device_up` ioctl path is unused (under `HCI_CHANNEL_USER` the kernel auto-ups
+the controller), so a small `ctypes`-backed `ioctl` shim saved as `fcntl.py` on
+the `PYTHONPATH` satisfies `import fcntl`.
+
+### 3.5 OPEN — what cuts `BT_REG_ON` after boot?
+`bluetooth_set_power: onoff = 0` deasserts `BT_REG_ON` at **boot +22 s** (no
+preceding error) — which is why `hci0` was found DOWN before anyone touched it.
+The §1b `brcm_bt_start` restart recovers it for a session, but the boot-time
+trigger is unconfirmed. Candidates: a power-mgmt policy in the
+`bluetooth-rfkill`/`bluesleep` LPM driver, or autosuspend on the shared `0-0044`
+I²C-expander rail (also feeds `sdhci`/`mdio`). **To close:** on a clean
+`reboot`, check `hciconfig hci0` *without* restarting anything — if DOWN, add a
+`brcm_bt_start` restart (or an LPM/autosuspend disable) to the boot path so it
+never needs manual intervention.
+
+### 3.6 Demoted hypothesis (for the record)
+*"3 Mbaud is a non-integer divisor of the 6.25 MHz `base_baud` → framing skew."*
+**Unlikely:** the 50 KB `.hcd` transferred cleanly at 3 Mbaud at boot, and
+alternate baud rates were already tried historically. The `-84` is a symptom of
+the unpatched chip (§3.2), not a baud problem.
+
+---
+
+## 4. Board revision (revA vs revB) — not software-discoverable
 
 Synaptics support: BT failed on **revB** (pin-mux), worked on **revA**; **Astra
-2.3** = revB patch, **Astra 2.4** = both revs. Boot/CM52 `RELEASE_NOTE.txt`
-confirms *"Support RDK revA, revB and revC board"*.
-
-**This board's rev cannot be read in software** — `/proc/device-tree/model`,
-`compatible`, and boot dmesg all return the rev-less `Synaptics SL2619 RDK`;
-`fw_printenv` is absent and there is no board-ID EEPROM. **Read the PCB
-silkscreen** (`REV A`/`REV B`) to know. Do **not** infer rev from "BT works" —
-v2.4 fixes revB too, so an enumerating radio is not evidence of revA. For BT,
-rev is now academic: v2.4 supports all revs uniformly, and this board's BT
-**does** enumerate + patch.
+2.3** = revB patch, **2.4** = both revs. This board's rev **cannot be read in
+software** — `/proc/device-tree/model`, `compatible`, and boot dmesg all return
+the rev-less `Synaptics SL2619 RDK`; `fw_printenv` is absent and there is no
+board-ID EEPROM. **Read the PCB silkscreen** if you need it. Do **not** infer
+rev from "BT works" — v2.4 fixes revB too, so an enumerating radio is not
+evidence of revA. For BT, rev is now academic.
 
 ---
 
-## 3. Root cause — what we know, and the one open question
-
-### 3.1 Confirmed (from the logs)
-1. **Boot bring-up succeeds.** `brcm_patchram_plus` sets 3 Mbaud, downloads the
-   50 KB `.hcd` cleanly (`Done setting baudrate`, `Done setting line discpline`),
-   `--enable_hci` creates `hci0`, BlueZ reads the full cap set. The revB pin-mux
-   fix is real.
-2. **The radio gets powered down.** `bluetooth_set_power: onoff = 0` (driver
-   drops `BT_REG_ON`) appears in the logs with *no* preceding error.
-3. **A Broadcom chip loses its RAM `.hcd` patch when `BT_REG_ON` drops.** So
-   after a power-down the chip is off/unpatched.
-4. **`hciconfig hci0 up` cannot recover it.** It re-powers but does **not**
-   re-download the patch, and a stale `patchram` may still own `/dev/ttyS1`.
-   Driving an unpatched/dead chip yields garbage on the UART
-   (`Frame reassembly failed (-84)`), the driver powers off again, and
-   `HCI_Reset`/`Read_Local_Version` (opcode `0x1003`) tx-times-out → the
-   `Connection timed out (110)`. **The `-84` is a symptom of the dead chip, not
-   the cause of the power-down.**
-
-### 3.2 OPEN — what cuts `BT_REG_ON`?
-Unknown. Something deasserts `BT_REG_ON` after boot with no error in front of the
-first event. Candidates not yet ruled out: a power-mgmt policy in the
-`bluetooth-rfkill` / `bluesleep` LPM driver, an autosuspend on the shared
-I²C-expander rail (`0-0044` also feeds `sdhci`/`mdio` consumers), or a
-`bluetoothd` action after the boot-time codec-cap read failures. **Until this is
-known, "restart fixes it" may be only temporary** — which is exactly what the
-stay-up test in §4 checks.
-
-### 3.3 Demoted hypothesis (kept for the record)
-*"3 Mbaud is a non-integer divisor of the 6.25 MHz `base_baud` → framing skew."*
-**Unlikely:** the 50 KB `.hcd` transferred cleanly at 3 Mbaud at boot (gross
-skew would have corrupted it), and alternate baud rates / `hciattach`
-permutations were already tried historically. Do not lead with a baud change.
-
----
-
-## 4. Recovery experiment + stay-up test (RUN ON BOARD)
-
-A bare `hciconfig hci0 up` is known to fail. Re-power + re-patch instead:
-
-```sh
-# board
-systemctl stop bluetooth                    # release the adapter from BlueZ
-systemctl restart brcm_bt_start.service     # kills stale patchram, re-powers BT_REG_ON,
-                                            #   re-downloads the .hcd, re-attaches H4 → fresh hci0
-sleep 3
-hciconfig hci0 up
-hciconfig hci0                              # expect: UP RUNNING
-```
-
-**Stay-up test (this is the real verdict, per §3.2):**
-```sh
-# board — does it survive past ~30-60 s and under load, or self-power-down again?
-sleep 45; hciconfig hci0                    # still UP RUNNING? or back to DOWN?
-systemctl start bluetooth
-bluetoothctl show | grep -i powered         # expect: Powered: yes
-timeout 8 bluetoothctl scan on              # expect discovery lines, no Frame-reassembly/power-down
-dmesg | tail -n 30                          # check for a fresh `onoff = 0` / `-84`
-```
-
-- **Stays UP past 45 s + survives scan → genuinely usable.**
-- **Bounces back to DOWN unprompted → §3.2 power-mgmt trigger is live.** Capture
-  `dmesg | grep -iE 'set_power|onoff|rfkill|bluesleep|-84'` around the drop —
-  that's the next thing to chase (LPM/autosuspend disable, not baud).
-
----
-
-## 5. BLE peripheral test (only after §4 stays up)
-
-To run the board as a BLE **peripheral** (advertise + GATT notify), a userspace
-HCI library such as [pybleno](https://github.com/Adam-Langley/pybleno) opens an
-`HCI_CHANNEL_USER` socket and claims the adapter **exclusively** — so it wants
-the *opposite* state from §4: adapter **DOWN**, `bluetoothd` **not** holding it.
-**Note:** if §3.2 is unresolved, the chip may power down under an exclusive
-claim too — get §4 stable first.
-
-```sh
-# board — hand the (patched, powered) radio to the peripheral library
-systemctl stop bluetooth
-hciconfig hci0 down                         # HCI_CHANNEL_USER needs the device DOWN (patch still resident)
-pip3 install pybleno --break-system-packages
-# pybleno needs small patches for Python 3.12 / kernel 6.x (BluetoothHCI.py socket handling)
-```
-
-Then run your advertiser against `hci0` and subscribe from a phone (e.g. nRF
-Connect) acting as central. Confirm advertising starts and GATT notifications
-reach the central with the adapter staying `UP`, `errors:0`.
-
----
-
-## 6. Diagnostics reference (RUN ON BOARD, read-only)
+## 5. Diagnostics reference (read-only)
 
 ```sh
 # board
 hciconfig -a                                              # transport, BD addr, state
-ps w | grep -iE 'patchram|hciattach|btattach' | grep -v grep   # stale attach holding ttyS1?
+ps w | grep -iE 'patchram|hciattach|btattach' | grep -v grep   # attach holding ttyS1?
 systemctl status brcm_bt_start.service --no-pager
 journalctl -u brcm_bt_start.service -b --no-pager | tail -n 40
 journalctl -b --no-pager | grep -iE 'set_power|onoff|rfkill|bluesleep|-84|0x1003|codec' | tail -n 40
 cat /var/lib/systemd/rfkill/platform-bt_reg_on:bluetooth  # 0 = unblocked (saved across reboot)
 ls -la /lib/firmware/bcm/SYN43711*.hcd                    # the patch file the service points at
+PYTHONPATH=/tmp:/tmp/pylibs python3 -c 'import pybleno, fcntl; print("imports OK")'  # staging sane?
 ```
 
 The attach service (for reference):
@@ -175,9 +216,17 @@ ExecStart=/bin/sh -c '/usr/bin/brcm_patchram_plus -d --tosleep=300000 --baudrate
     --use_baudrate_for_download --no2bytes --enable_hci --patchram /lib/firmware/bcm /dev/ttyS1 &'
 ```
 
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `hciconfig up` → `Connection timed out (110)` | chip powered down, patch lost | `systemctl restart brcm_bt_start.service` (§3.2) |
+| pybleno → `Command Disallowed` | no kernel HCI Reset since attach | `hciconfig hci0 up && hciconfig hci0 down` first (§3.3) |
+| `No module named 'fcntl'` / `'pybleno'` | staging missing / wrong `PYTHONPATH` | re-do §1a; use `PYTHONPATH=/tmp:/tmp/pylibs` |
+| pybleno bind fails / `Device or resource busy` | `hci0` UP or held by BlueZ | `systemctl stop bluetooth; hciconfig hci0 down` |
+| `hci0` DOWN after a reboot | §3.5 boot trigger | §1b restart; consider a boot-path fix |
+
 ---
 
-## 7. Hardware/driver reference (as-built)
+## 6. Hardware/driver reference (as-built)
 
 ```
 M.2 daughter-card combo: SYN43711 (Broadcom-class Wi-Fi/BT)
@@ -189,12 +238,25 @@ M.2 daughter-card combo: SYN43711 (Broadcom-class Wi-Fi/BT)
              attach: brcm_bt_start.service → brcm_patchram_plus → hci0 (BD = wlan0 MAC + 1)
 ```
 Combo caveat: Wi-Fi + BT share one module. The `0-0044` expander also feeds
-`sdhci`/`mdio` consumers — relevant when chasing the §3.2 power-down trigger.
+`sdhci`/`mdio` consumers — relevant when chasing the §3.5 power-down trigger.
+
+---
+
+## 7. Remaining work
+
+1. **Wire the real notify into your app.** Replace any stdout/mock dispense path
+   with a real pybleno `notify` call. Design note: pybleno needs `hci0` **DOWN +
+   HCI_CHANNEL_USER (exclusive)** while a BlueZ-managed flow (`bluetoothctl`)
+   wants it **UP/managed** — so the notify client's bind/release lifecycle (incl.
+   the §3.3 reset cycle) must slot cleanly into your application's flow.
+2. **Close §3.5** — clean-`reboot` check; add a boot-path fix if `hci0` comes up DOWN.
+3. **Persist staging** — copy `pybleno/` + `fcntl.py` (+ runner) to `/mnt/sdcard/`
+   so it survives reboot (`/tmp` is volatile).
 
 ---
 
 ## References
 - Prerequisite: [`sl2619-postrecovery-bringup.md`](sl2619-postrecovery-bringup.md) (network + SSH)
 - Synaptics support (2026-06-01): revB pin-mux fixed in Astra 2.3 (patch) / 2.4 (both revs).
-- Astra SDK docs: <https://synaptics-astra.github.io/doc/v/latest/>
 - pybleno (userspace BLE peripheral): <https://github.com/Adam-Langley/pybleno>
+- Astra SDK docs: <https://synaptics-astra.github.io/doc/v/latest/>
